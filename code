@@ -1,0 +1,212 @@
+
+library(data.table)
+library(dplyr)
+library(table1)
+library(gtsummary)
+library(survival)
+library(lme4)
+library(ggplot2)
+
+data <- fread("xxxx") #Data file has been blinded
+data$respifailure
+data$respifailuresev <- case_when(
+  data$pf>300 ~ 0,
+  (data$pf>200 & data$pf<=300) ~ 1,
+  (data$pf>100 & data$pf<=200) ~ 2,
+  (data$pf<100) ~ 3,
+)
+data <- data %>% filter(ICU_SRCE==1)
+write.csv(data, "xxxx.csv")
+
+
+data$adjustedApache <- data$Apache3Score - data$OxygenationScore
+data$anzrod <- data$ANZRODRiskOfDeath*100
+data$anzrod %>% summary
+
+data$HospitalClassification %>% as.factor %>% summary
+data$HospitalClassification[data$HospitalClassification=="Metropolitan"] <- "Tertiary"
+
+#Primary analysis: sex, dx, hospclass, jurisidction, apache
+primary <- glmer(DIED_HOSP~respifailure+male+as.factor(AP3DIAG)+ELECT_SURG+HospitalClassification+adjustedApache+(1|DSITEID), data = data,
+               family = binomial(link="logit"),  nAGQ = 0, glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+neator(primary)
+
+#Sensi: sex, age, comorbidities (resp, cvm), dx, sofa, hosp, jursidction, treatment, icuadm_srce
+sensianzrod <- glmer(DIED_HOSP~respifailure+AGE+anzrod+HospitalClassification+(1|DSITEID), data = data,
+                   family = binomial(link="logit"),  nAGQ = 0, glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+neator(sensianzrod)
+
+#Sensi: severity of respi failure
+sensipf <- glmer(DIED_HOSP~as.factor(respifailuresev)+male+as.factor(AP3DIAG)+ELECT_SURG+HospitalClassification+adjustedApache+(1|DSITEID), data = data,
+                 family = binomial(link="logit"),  nAGQ = 0, glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+neator(sensipf)
+
+#Subgroups: age
+data$age65 <- ifelse(data$AGE<65,0,1)
+subgroupage <- glmer(DIED_HOSP~respifailure*age65+male+as.factor(AP3DIAG)+ELECT_SURG+HospitalClassification+adjustedApache+(1|DSITEID), data = data,
+                     family = binomial(link="logit"), nAGQ = 0, glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+neator(subgroupage)
+summary(subgroupage)
+
+young <- update(primary, data = data[data$age65==0])
+neator(young)
+
+old <- update(primary, data = data[data$age65==1])
+neator(old)
+
+#Subgroups: type of surgery
+subgroupsurgery <- glmer(DIED_HOSP~respifailure*as.factor(AP3DIAG)+ELECT_SURG+male+HospitalClassification+adjustedApache+(1|DSITEID), data = data,
+                         family = binomial(link="logit"), nAGQ = 0, glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+summary(subgroupsurgery)
+
+valves <- glmer(DIED_HOSP~respifailure+male+ELECT_SURG+HospitalClassification+adjustedApache+(1|DSITEID), data = data[data$AP3DIAG=="1206"],
+                family = binomial(link="logit"),  nAGQ = 0, glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+neator(valves)
+
+cabg <- update(valves, data = data[data$AP3DIAG=="1207"])
+neator(cabg)
+
+combined <- update(valves, data = data[data$AP3DIAG=="1212"])
+neator(combined)
+
+#Subgroups: nature of surgery
+subgroupnature <- glmer(DIED_HOSP~respifailure*ELECT_SURG+as.factor(AP3DIAG)+male+HospitalClassification+adjustedApache+(1|DSITEID), data = data,
+                        family = binomial(link="logit"),  nAGQ = 0, glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+summary(subgroupnature)
+
+elective <-  glmer(DIED_HOSP~respifailure+as.factor(AP3DIAG)+male+HospitalClassification+adjustedApache+(1|DSITEID), 
+                   data = data[data$ELECT_SURG==1], family = binomial(link="logit"), nAGQ = 0,
+                   glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+neator(elective)
+emergent <-update(elective, data = data[data$ELECT_SURG==0]) 
+neator(emergent)
+
+######### NON-LINEAR ###########
+nonl <- data %>% filter(!is.na(ELECT_SURG))
+nonl$pf <- ifelse(nonl$pf>600,600,nonl$pf)
+freqmodel <- glmer(DIED_HOSP~pf+male+as.factor(AP3DIAG)+ELECT_SURG+HospitalClassification+adjustedApache+(1|DSITEID),
+                   family = binomial(link = "logit"), data = nonl, nAGQ = 0,
+                   glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+freqmodel_tidy <-broom.mixed::tidy(freqmodel, conf.int = T, exponentiate=TRUE)
+freqmodel_tidy
+
+# Create predicted probabilities of hospital mortality
+nonl$pred_freqmodel <-  predict(freqmodel, type = "response")
+
+# Plot Continuous PF and Conditional Mortality
+mort_age_adj <- ggplot(data=nonl, aes(x=pf, y=pred_freqmodel))+
+  geom_smooth(data = nonl, method = "glm", formula = y ~ splines::ns(x, 4), se=TRUE)+
+  labs(x=expression(paste(PaO[2]:FiO[2], " Ratio")), y="Conditional Probability of Hospital Mortality", title="Adjusted association of Day 1 PF Ratio and Hospital Mortality")+
+  coord_cartesian(ylim = c(0,0.06))+
+  theme_bw() +
+  theme(panel.grid.major.x = element_blank())
+mort_age_adj
+
+fit1 <- lm(pred_freqmodel~splines::ns(AGE, df=3), data = data)
+age_seq1 <- seq(min(data$AGE), max(data$AGE), length.out = 100)
+pred1 <- predict(fit1, newdata = data.frame(AGE = age_seq1))
+pred_deriv1 <- diff(pred1) / diff(age_seq1)
+pred_second_deriv1 <- diff(pred_deriv1) / diff(age_seq1[-1])
+pred_second_deriv1
+inflection_point1 <- age_seq[which(diff(sign(pred_deriv1)) != 0)]
+inflection_point1 <- age_seq[which(diff(sign(pred_second_deriv1)) != 0) + 1]  # +1 to align with age_seq
+inflection_point1
+
+# Generate a line from the initial slow rise to the final point
+start1 <- c(age_seq1[1], pred1[1])
+end1 <- c(age_seq1[length(age_seq1)], pred1[length(pred1)])
+
+# Calculate the distance from each point to the line
+d1 <- abs((end1[2]-start1[2])*age_seq1-(end1[1]-start1[1])*pred1+end1[1]*start1[2]-end1[2]*start1[1]) /
+  sqrt((end1[2]-start1[2])^2+(end1[1]-start1[1])^2)
+
+# Find the age with the maximum distance, indicating the elbow point
+elbow_age <- age_seq[which.max(d1)]
+elbow_age
+
+######## SUBGROUPS FOR NON-LINEAR ########
+#Age first
+nonl$age65 <- ifelse(nonl$age65==0, "Less than 65 years", "65 years or more")
+nonl$age65 <- factor(nonl$age65, levels = c("Less than 65 years", "65 years or more"))
+mort_age_adj_age <- ggplot(data=nonl, aes(x=pf, y=pred_freqmodel, group = as.factor(age65)))+
+  geom_smooth(data = nonl, aes(x=pf, y=pred_freqmodel, color=as.factor(age65)), method = "glm", formula = y ~ splines::ns(x, 4), se=TRUE)+
+  labs(x=expression(paste(PaO[2]:FiO[2], " Ratio")), y="Conditional Probability of Hospital Mortality", title="Adjusted association of Day 1 PF Ratio and Hospital Mortality")+
+  coord_cartesian(ylim = c(0,0.08))+
+  theme_bw() +
+  theme(panel.grid.major.x = element_blank()) +
+  scale_color_manual(values = c("blue", "red")) +
+  labs(color = "Age group")
+mort_age_adj_age
+
+#Type of surgery
+nonl$surgery <- case_when(
+  nonl$AP3DIAG=="1206" ~ "CABG",
+  nonl$AP3DIAG=="1207" ~ "Valvular surgery",
+  nonl$AP3DIAG=="1212" ~ "Combined"
+)
+nonl$surgery %>% as.factor %>% summary
+nonl$surgery <- factor(nonl$surgery, levels = c("CABG", "Valvular surgery", "Combined"))
+
+mort_age_adj_surg <- ggplot(data=nonl, aes(x=pf, y=pred_freqmodel, group = as.factor(surgery)))+
+  geom_smooth(data = nonl, aes(x=pf, y=pred_freqmodel, color=as.factor(surgery)), method = "glm", formula = y ~ splines::ns(x, 4), se=TRUE)+
+  labs(x=expression(paste(PaO[2]:FiO[2], " Ratio")), y="Conditional Probability of Hospital Mortality", title="Adjusted association of Day 1 PF Ratio and Hospital Mortality")+
+  coord_cartesian(ylim = c(0,0.083))+
+  theme_bw() +
+  theme(panel.grid.major.x = element_blank()) +
+  scale_color_manual(values = c("blue", "red", "darkgreen")) +
+  labs(color = "Type of surgery")
+mort_age_adj_surg
+
+#Nature of surgery
+nonl$nature <- case_when(
+  nonl$ELECT_SURG==0 ~ "Emergency",
+  nonl$ELECT_SURG==1 ~ "Elective"
+)
+nonl$nature %>% as.factor %>% summary
+
+mort_age_adj_nat <- ggplot(data=nonl, aes(x=pf, y=pred_freqmodel, group = as.factor(nature)))+
+  geom_smooth(data = nonl, aes(x=pf, y=pred_freqmodel, color=as.factor(nature)), method = "glm", formula = y ~ splines::ns(x, 4), se=TRUE)+
+  labs(x=expression(paste(PaO[2]:FiO[2], " Ratio")), y="Conditional Probability of Hospital Mortality", title="Adjusted association of Day 1 PF Ratio and Hospital Mortality")+
+  coord_cartesian(ylim = c(0,0.175))+
+  theme_bw() +
+  theme(panel.grid.major.x = element_blank()) +
+  scale_color_manual(values = c("blue", "red")) +
+  labs(color = "Nature of surgery")
+mort_age_adj_nat
+
+#R1 analyses
+data$pf %>% as.numeric %>% summary
+data$sofapf <- ifelse(
+  data$pf>400,0, ifelse(
+    data$pf>=300,1, ifelse(
+      data$pf>=200,2, ifelse(
+        data$pf>=100,3,4))))
+data$sofapf %>% as.factor %>% summary
+data$sofanew <- data$sofa_score_derived - data$sofapf 
+
+  
+sensisofa <- glmer(DIED_HOSP~respifailure+sofanew+AGE+CHR_CVS+CHR_RESP+CHR_LIV+CHR_REN+dm+IMMUNSUP+frail+male+as.factor(AP3DIAG)+ELECT_SURG+HospitalClassification+(1|DSITEID), data = data,
+                 family = binomial(link="logit"),  nAGQ = 0, glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+neator(sensisofa)
+
+data$bmi <- data$WEIGHT / (data$HEIGHT/100)^2
+data$bmi %>% as.numeric %>% summary
+
+data$bmi <- ifelse(data$bmi<12,12, 
+                   ifelse(data$bmi>70,70, data$bmi))
+data$bmi %>% as.numeric %>% summary
+
+data$bmicat[is.na(data$bmi)] <- "Unknown"
+data$bmicat <- ifelse(data$bmi<18.5, "Underweight",
+                      ifelse(data$bmi<25, "Healthy",
+                             ifelse(data$bmi<30, "Overweight", "Obese")))
+data$bmicat %>% as.factor %>% summary
+data$bmicat[is.na(data$bmicat)] <- "Unknown"
+data$bmicat <- data$bmicat %>% factor(
+  levels = c("Healthy", "Underweight", "Overweight", "Obese", "Unknown")
+)
+data$bmicat %>% as.factor %>% summary
+
+inclbmi <- primary <- glmer(DIED_HOSP~respifailure+male+as.factor(AP3DIAG)+ELECT_SURG+HospitalClassification+adjustedApache+bmicat+(1|DSITEID), data = data,
+                            family = binomial(link="logit"),  nAGQ = 0, glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+neator(inclbmi)
